@@ -508,6 +508,11 @@ class ForwardOutput(NamedTuple):
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
+    # Optional per-request logprob payloads keyed by uid, filled by forward_batch()
+    # when a request asks for them: ("logprobs", sampled_id, [(id, logprob), ...]) for
+    # the top-K tail, ("logits", sampled_id, [(id, logit), ...]) for a gather at
+    # explicit token ids. None keeps the reply shape unchanged for every other request.
+    logprobs: dict[int, tuple[str, int, list[tuple[int, float]]]] | None = None
 
 
 class Engine:
@@ -1483,13 +1488,64 @@ class Engine:
 
         batch_logits = logits[: batch.size]
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
+        # Logprob exposure: fill the per-request payloads for the requests that asked,
+        # before the batch logits go out of scope. Prefill emits the first token's
+        # distribution; decode emits the new step's. Raw logits ship unfiltered in
+        # request order; the top-K tail is computed here (GPU-cheap log_softmax).
+        wants = [r for r in batch.reqs if r.sampling_params.logprobs or r.sampling_params.logits_ids]
+        logprobs_out = None
+        if wants:
+            if batch.rows_per_req is not None and batch.rows_per_req != 1:
+                raise AssertionError("logprob payloads are supported only with one row per request")
+            rows = batch_logits[: len(batch.reqs)].float()
+            payloads: dict[int, tuple[str, int, list[tuple[int, float]]]] = {}
+            topk_rows: list[torch.Tensor] = []
+            topk_reqs: list[Req] = []
+            topk_ks: list[int] = []
+            for row, r in enumerate(batch.reqs):
+                p = r.sampling_params
+                if p.logits_ids:
+                    V = rows.shape[1]
+                    bad = [i for i in p.logits_ids if i < 0 or i >= V]
+                    if bad:
+                        # never index out of bounds: a bad client id must fail its own
+                        # request with a clean error, not kill the batch's CUDA context
+                        payloads[r.uid] = ("error", int(next_tokens_gpu[row].item()), [(int(bad[0]), float("nan"))])
+                        continue
+                    ids = torch.tensor(p.logits_ids, dtype=torch.long, device=rows.device)
+                    vals = rows[row].index_select(0, ids)
+                    payloads[r.uid] = (
+                        "logits",
+                        int(next_tokens_gpu[row].item()),
+                        [(int(t), float(v)) for t, v in zip(ids.tolist(), vals.tolist())],
+                    )
+                elif p.logprobs:
+                    topk_rows.append(rows[row])
+                    topk_reqs.append(r)
+                    topk_ks.append(int(p.logprobs))
+            if topk_rows:
+                stacked = torch.stack(topk_rows)
+                topk = min(max(topk_ks), stacked.shape[1])
+                log_softmax = torch.log_softmax(stacked, dim=-1)
+                top_vals, top_ids = torch.topk(log_softmax, topk, dim=-1)
+                for row, r in enumerate(topk_reqs):
+                    k = topk_ks[row]
+                    payloads[r.uid] = (
+                        "logprobs",
+                        int(next_tokens_gpu[row].item()),
+                        [
+                            (int(t), float(v))
+                            for t, v in zip(top_ids[row, :k].tolist(), top_vals[row, :k].tolist())
+                        ],
+                    )
+            logprobs_out = payloads
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
             self.spec.on_prefill(batch, next_tokens_gpu)
-        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event, logprobs_out)
 
     @torch.inference_mode()
     def _warmup_prefill(self) -> None:

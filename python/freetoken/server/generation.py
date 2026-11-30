@@ -150,6 +150,9 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # Logprob exposure passthrough of UserReply.logprobs (see DetokenizeMsg): the
+    # sampled step's (kind, sampled_token_id, pairs), None when the request did not ask.
+    logprobs: tuple[str, int, list[tuple[int, float]]] | None = None
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -232,6 +235,8 @@ def resolve_sampling(
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
+    logprobs: int | None = None,
+    logits_ids: list[int] | None = None,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -256,6 +261,8 @@ def resolve_sampling(
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
+        logprobs=logprobs,
+        logits_ids=logits_ids,
     )
 
 
@@ -866,6 +873,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     completion_tokens = 0
     cached_tokens = 0
     timings: dict[str, Any] | None = None
+    logprobs_payload: tuple[str, int, list[tuple[int, float]]] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     async for ack in state.wait_for_ack(uid):
@@ -876,6 +884,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens += ack.cached_tokens
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
+        logprobs_payload = getattr(ack, "logprobs", None) or logprobs_payload
         full_content += ack.incremental_output
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
@@ -903,4 +912,5 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         matched_stop=engine_matched_stop,
         cached_tokens=cached_tokens,
         timings=timings,
+        logprobs=logprobs_payload,
     )

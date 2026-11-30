@@ -132,6 +132,11 @@ class GenerateRequest(BaseModel):
     prompt: str
     max_tokens: int
     ignore_eos: bool = False
+    # Logprob exposure: top-K logprobs of the sampled step, or a gather of the raw
+    # pre-softmax logits at explicit token ids (gather-at-ids). Both ride every
+    # sampled step's SSE event as "logprobs" / "logits".
+    logprobs: int | None = None
+    logits_ids: list[int] | None = None
 
 
 @dataclass
@@ -391,9 +396,21 @@ class FrontendManager:
                 yield f"data: {json.dumps({'error': ack.error, 'code': getattr(ack, 'error_code', None)})}\n\n".encode()
                 break
             if ack.incremental_output:
+                event: dict[str, Any] = {"text": ack.incremental_output}
+                # Logprob exposure: the sampled step's top-K logprobs or gather-at-ids
+                # raw logits, when the request asked for either. An out-of-range gather
+                # id surfaces as an error event instead of a bogus logits array.
+                if ack.logprobs is not None:
+                    kind, sampled_id, pairs = ack.logprobs
+                    if kind == "error":
+                        yield f"data: {json.dumps({'error': f'logits_ids: token id {pairs[0][0]} is out of range for this model'})}\n\n".encode()
+                        break
+                    event["logprobs" if kind == "logprobs" else "logits"] = [
+                        [tid, val] for tid, val in pairs
+                    ]
                 # SSE: JSON-encode (so a newline inside a token can't break the frame)
                 # and terminate every event with a blank line.
-                yield f"data: {json.dumps({'text': ack.incremental_output}, ensure_ascii=False)}\n\n".encode()
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
             if ack.finished:
                 break
         yield b"data: [DONE]\n\n"
@@ -953,6 +970,8 @@ async def generate(req: GenerateRequest, request: Request):
             sampling_params=SamplingParams(
                 ignore_eos=req.ignore_eos,
                 max_tokens=req.max_tokens,
+                logprobs=req.logprobs,
+                logits_ids=req.logits_ids,
             ),
         )
     )

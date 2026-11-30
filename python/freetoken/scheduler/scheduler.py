@@ -372,6 +372,18 @@ class Scheduler(SchedulerIOMixin):
                         continue
                     msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
                     req.stats.stamp_token(now)
+                    # logprob payload for this step: ForwardOutput.logprobs carries the
+                    # sampled step's per-request payloads keyed by uid; the drain runs
+                    # per-step, so each commit's reply gets its own row's payload.
+                    # getattr: plain-tuple outputs (legacy producers) simply have none.
+                    output_logprobs = getattr(output, "logprobs", None)
+                    if output_logprobs is not None and (payload := output_logprobs.get(req.uid)):
+                        kind, sampled_id, pairs = payload
+                        msg.logprobs = (
+                            kind,
+                            int(sampled_id),
+                            [(int(t), float(v)) for t, v in pairs],
+                        )
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
                     if msg.finished or req.sampling_params.timings_per_token:

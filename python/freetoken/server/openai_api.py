@@ -86,6 +86,8 @@ def chat_request_to_genspec(
             presence_penalty=req.presence_penalty,
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
+            logprobs=getattr(req, "logprobs", None),
+            logits_ids=getattr(req, "logits_ids", None),
         ),
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
@@ -255,6 +257,29 @@ async def handle_chat_completion(
     }
     if (timings := timings_block(state, result.timings)) is not None:
         response["timings"] = timings
+    # Logprob exposure: the sampled step's top-K tail (OpenAI-style logprobs) or the
+    # gather-at-ids raw logits, when the request asked for either. An out-of-range
+    # gather id surfaces as the client error the engine refused to serve.
+    if result.logprobs is not None:
+        kind, sampled_id, pairs = result.logprobs
+        if kind == "error":
+            return create_error_response(
+                f"logits_ids: token id {pairs[0][0]} is out of range for this model", param="logits_ids"
+            )
+        if kind == "logprobs":
+            response["logprobs"] = {
+                "content": [
+                    {
+                        "token": _token_str(state, sampled_id),
+                        "logprob": pairs[0][1] if pairs else None,
+                        "top_logprobs": [
+                            {"token": _token_str(state, tid), "logprob": val} for tid, val in pairs
+                        ],
+                    }
+                ]
+            }
+        else:
+            response["logprobs"] = {"content": None, "gather": [[tid, val] for tid, val in pairs]}
     return response
 
 
@@ -487,6 +512,12 @@ async def handle_completion(
         )
         text = ""
         finish_reason = "stop"
+        # Logprob exposure: one payload per sampled step. Each engine reply carries the
+        # step it sampled (see DetokenizeMsg.logprobs); the accumulated lists line up
+        # with the generated tokens one-to-one.
+        lp_kinds: list[str] = []
+        lp_ids: list[int] = []
+        lp_pairs: list[list[tuple[int, float]]] = []
         async for ack in state.wait_for_ack(uid):
             if getattr(ack, "error", None):
                 return _reply_error_response(ack.error, getattr(ack, "error_code", None))
@@ -494,12 +525,49 @@ async def handle_completion(
             completion_tokens += ack.completion_tokens_delta
             cached_tokens += ack.cached_tokens
             text += ack.incremental_output
+            if getattr(ack, "logprobs", None) is not None:
+                kind, sampled_id, pairs = ack.logprobs
+                lp_kinds.append(kind)
+                lp_ids.append(sampled_id)
+                lp_pairs.append(pairs)
             if ack.finished:
                 if index == 0:
                     first_timings = getattr(ack, "timings", None)
                 finish_reason = getattr(ack, "finish_reason", None) or "stop"
                 break
-        choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None})
+        # An out-of-range gather id surfaces as the client error the engine refused to serve.
+        if lp_kinds and lp_kinds[0] == "error":
+            return create_error_response(
+                f"logits_ids: token id {lp_pairs[0][0][0]} is out of range for this model", param="logits_ids"
+            )
+        choice: dict[str, Any] = {"index": index, "text": text, "finish_reason": finish_reason}
+        if lp_kinds:
+            if lp_kinds[0] == "logprobs":
+                choice["logprobs"] = {
+                    "tokens": [_token_str(state, tid) for tid in lp_ids],
+                    "token_logprobs": [pairs[0][1] if pairs else None for pairs in lp_pairs],
+                    "top_logprobs": [
+                        [
+                            {
+                                "token": _token_str(state, tid),
+                                "logprob": val,
+                                "bytes": list(_token_str(state, tid).encode("utf-8")),
+                            }
+                            for tid, val in pairs
+                        ]
+                        for pairs in lp_pairs
+                    ],
+                }
+            else:
+                choice["logprobs"] = {
+                    "tokens": [_token_str(state, tid) for tid in lp_ids],
+                    "token_logprobs": [None] * len(lp_ids),
+                    "top_logprobs": [None] * len(lp_ids),
+                    "gather": [[[tid, val] for tid, val in pairs] for pairs in lp_pairs],
+                }
+        else:
+            choice["logprobs"] = None
+        choices.append(choice)
 
     response: dict[str, Any] = {
         "id": f"cmpl-{uuid.uuid4().hex}",
@@ -638,6 +706,8 @@ def _resolve_sampling(
         presence_penalty=req.presence_penalty,
         frequency_penalty=req.frequency_penalty,
         timings_per_token=timings_per_token,
+        logprobs=getattr(req, "logprobs", None),
+        logits_ids=getattr(req, "logits_ids", None),
     )
 
 
@@ -699,6 +769,18 @@ def _tool_call_id(name: str | None, index: int) -> str:
     return f"call_{prefix}_{index}_{uuid.uuid4().hex[:8]}"
 
 
+def _token_str(state: Any, token_id: int) -> str:
+    """Detokenize one token id for the logprobs block. The frontend tokenizer is the
+    same TokenizeManager the detokenizer worker runs, so the pieces render identically;
+    a missing/unbuildable tokenizer degrades to the raw id instead of failing the reply."""
+    try:
+        tok = state.frontend_tokenizer()
+        piece = tok.tokenizer.decode([int(token_id)])
+        return piece if piece else f"tok:{token_id}"
+    except Exception:  # noqa: BLE001 — the numeric id is a fine fallback for a probe
+        return f"tok:{token_id}"
+
+
 def _chat_chunk(req: ChatCompletionRequest, uid: int, choices: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "id": f"chatcmpl-{uid}",
@@ -743,8 +825,6 @@ def _response_format_unsupported(response_format: dict[str, Any] | None) -> bool
 def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
     if _is_token_prompt(req.prompt):
         return "OpenAI token-id prompt inputs are not supported; pass text prompt strings instead"
-    if req.logprobs is not None:
-        return "logprobs is not supported"
     if req.echo:
         return "echo is not supported"
     if req.suffix is not None:

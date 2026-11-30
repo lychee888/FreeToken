@@ -61,6 +61,9 @@ class UserReply(BaseFrontendMsg):
     finish_reason: str | None = None
     # The stop string that ended generation (Anthropic reports it as stop_reason='stop_sequence').
     matched_stop: str | None = None
+    # Logprob exposure passthrough of DetokenizeMsg.logprobs: (kind, sampled_token_id,
+    # pairs) for the sampled step, None otherwise (see DetokenizeMsg).
+    logprobs: tuple[str, int, list[tuple[int, float]]] | None = None
 
 
 @dataclass

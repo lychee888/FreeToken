@@ -29,6 +29,13 @@ class SamplingParams:
     # Stamp the ReqStats snapshot on every reply, not just the terminal one (llama.cpp's
     # timings_per_token; the API layer has already ANDed it with --enable-timings-report).
     timings_per_token: bool = False
+    # Logprob exposure for the sampled step (typed-decision / classification surface):
+    # logprobs asks for the top-K logprobs of the distribution the request samples from;
+    # logits_ids asks for the RAW pre-softmax logits gathered at explicit token ids
+    # (gather-at-ids: a tiny payload that serves masked-softmax over a fixed option set).
+    # Both ride the sampled token's reply; None keeps the wire format unchanged.
+    logprobs: int | None = None
+    logits_ids: list[int] | None = None
 
     @property
     def is_greedy(self) -> bool:

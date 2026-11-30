@@ -53,6 +53,14 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # plus every intermediate reply when sampling_params.timings_per_token was set;
     # None on other intermediate replies, errors and aborts.
     timings: dict | None = None
+    # Logprob exposure for the sampled step (None on requests that did not ask):
+    # (kind, sampled_token_id, pairs) where kind is "logprobs" (pairs are the top-K
+    # (token_id, logprob) tail of the sampled step's distribution) or "logits" (pairs
+    # are the RAW pre-softmax logits gathered at the request's explicit token ids,
+    # gather-at-ids). Emitted on the sampled step's reply only -- prefill's first
+    # token, decode's new token -- so every step of the completion carries one when
+    # the request asks. On speculative verify steps the payload is the last row's.
+    logprobs: tuple[str, int, list[tuple[int, float]]] | None = None
 
 
 @dataclass

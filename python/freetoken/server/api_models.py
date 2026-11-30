@@ -95,6 +95,10 @@ class ChatCompletionRequest(BaseModel):
     function_call: Any | None = None
     logit_bias: dict[str, float] | None = None
     response_format: dict[str, Any] | None = None
+    # Logprob exposure extension (beyond OpenAI's chat surface): gather-at-ids. When set,
+    # the response carries the RAW pre-softmax logits of the sampled step gathered at
+    # these token ids under the top-level "logprobs" key.
+    logits_ids: list[int] | None = None
 
     @model_validator(mode="after")
     def _sync_max_completion_tokens(self) -> "ChatCompletionRequest":
@@ -124,6 +128,9 @@ class CompletionRequest(BaseModel):
     frequency_penalty: float = Field(default=0.0, ge=-2.0, le=2.0, allow_inf_nan=False)
     ignore_eos: bool = False
     logprobs: int | None = None
+    # Logprob exposure extension: gather-at-explicit-IDs. When set, the response's
+    # logprobs block carries the RAW pre-softmax logits gathered at these token ids.
+    logits_ids: list[int] | None = None
     echo: bool = False
     suffix: str | None = None
     logit_bias: dict[str, float] | None = None
