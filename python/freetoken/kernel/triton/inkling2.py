@@ -1043,8 +1043,8 @@ def _gate_inputs_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
-    g = tl.program_id(0)
-    t = tl.program_id(1).to(tl.int64)
+    g = tl.program_id(1)
+    t = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     x = tl.load(x_ptr + g * stride_xg + t * stride_xt + offs, mask=mask, other=0.0).to(tl.float32)
@@ -1060,7 +1060,7 @@ def gate_inputs(x: torch.Tensor, m: torch.Tensor, eps: float) -> torch.Tensor:
     out = torch.empty((G, T, 2 * H), dtype=torch.bfloat16, device=m.device)
     if T == 0:
         return out
-    _gate_inputs_kernel[(G, T)](
+    _gate_inputs_kernel[(T, G)](
         x, m, out, H, x.stride(0), x.stride(1), m.stride(0), m.stride(1), out.stride(0), out.stride(1), eps,
         BLOCK_H=triton.next_power_of_2(H), num_warps=8,
     )
@@ -1088,8 +1088,8 @@ def _gate_combine_kernel(
     NORM: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    g = tl.program_id(0)
-    t = tl.program_id(1).to(tl.int64)
+    g = tl.program_id(1)
+    t = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     fg = fg_ptr + g * stride_fg + t * stride_ft
@@ -1129,7 +1129,7 @@ def gate_combine(
     if T == 0:
         return out
     w = norm_weight if norm_weight is not None else m
-    _gate_combine_kernel[(G, T)](
+    _gate_combine_kernel[(T, G)](
         forget_gain, x, m, w, out, H,
         forget_gain.stride(0), forget_gain.stride(1), x.stride(0), x.stride(1), m.stride(0), m.stride(1),
         w.stride(0) if norm_weight is not None else 0, out.stride(0), out.stride(1), norm_eps,
