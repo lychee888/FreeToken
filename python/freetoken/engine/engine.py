@@ -622,6 +622,18 @@ class Engine:
             page_bytes, fixed_bytes = self._pool_cls.kv_cost(config)[:2]
             available_memory = fixed_bytes + (available_memory - spec_fixed - fixed_bytes) * page_bytes // (page_bytes + draft_page)
         self.num_pages = self._pool_cls.solve_num_pages(config, available_memory)
+        # Packed-pool stage-2 (inkling-longctx docs/packed-pool-design.md 2.5/6.4):
+        # with the CSA prefill path sealing far pages, the dense full pool only has to
+        # hold the live-dense working set (recent window + one prefill chunk + slack),
+        # not the served ceiling. Opt-in clamp, default off.
+        _cap_tokens = int(os.environ.get("FREETOKEN_PACKED_DENSE_CAP_TOKENS", "0") or 0)
+        if _cap_tokens > 0:
+            _cap_pages = max(2, -(-int(_cap_tokens) // config.page_size))
+            if _cap_pages < self.num_pages:
+                logger.info("packed dense cap: num_pages %d -> %d"
+                            " (FREETOKEN_PACKED_DENSE_CAP_TOKENS=%d)",
+                            self.num_pages, _cap_pages, _cap_tokens)
+                self.num_pages = _cap_pages
         num_tokens = self.num_pages * config.page_size
         self.ctx.kv_cache = self.kv_cache = create_kv_pool(
             config, self.num_pages, device=self.device, dtype=self.dtype
