@@ -92,6 +92,19 @@ class CacheManager:
         # attributes leave the defaults untouched (Gemma4).
         if swa_pool is not None:
             self.prefill_chunk_budget = getattr(swa_pool, "prefill_chunk_budget", None)
+        # Packed-shadow release policy (see kvcache/packed_shadow.py): a pool running the CSA
+        # packed far region hands fully-covered pages here at seal time. quarantine (default)
+        # is bookkeeping-only -- dense rows stay intact and the normal finish free returns
+        # every page exactly once; ring returns pages to free_slots immediately (experimental:
+        # needs a fallback-free CSA core, parity off, and non-contiguous kv_indices handling).
+        self.packed_free_mode = os.environ.get("FREETOKEN_PACKED_FREE_MODE", "quarantine").strip().lower()
+        assert self.packed_free_mode in ("quarantine", "ring"), (
+            f"FREETOKEN_PACKED_FREE_MODE must be quarantine|ring, got {self.packed_free_mode!r}"
+        )
+        self._packed_ring_freed: set[int] = set()
+        self.packed_stats = {"seal_released_pages": 0, "ring_freed_pages": 0}
+        if self.swa_paged and getattr(swa_pool, "packed_shadow", None) is not None:
+            swa_pool.set_packed_release_sink(self.free_packed_pages)
         self.prefix_cache = self._make_prefix_cache(device, page_size, type)
         self.device = device
         self.num_pages = num_pages
@@ -713,6 +726,9 @@ class CacheManager:
         self.page_table = page_table
         self.free_slots = torch.arange(num_pages, dtype=torch.int32, device=device) * self.page_size
         self.prefix_cache = self._make_prefix_cache(device, self.page_size, self.cache_type)
+        # Idle-only: no request can own ring-released or shadow-tracked pages here.
+        self._packed_ring_freed.clear()
+        self.packed_stats = {"seal_released_pages": 0, "ring_freed_pages": 0}
         # The discarded hybrid tree owned donated GDN-snapshot slots; rebuild is idle-only, so
         # reclaim the whole LinearStatePool free-list (else those slots leak -> admission hangs).
         if self.is_hybrid:
@@ -733,6 +749,10 @@ class CacheManager:
             yield
         finally:
             del self._free
+            if self._packed_ring_freed:
+                # Same ring-mode guard as _free: a page released at seal time must not be
+                # returned again by a deferred (lazy) finish free.
+                lazy_free_list = [self._filter_ring_freed(l[:: self.page_size]) for l in lazy_free_list]
             self.free_slots = torch.cat([self.free_slots] + lazy_free_list)
 
     def flush(self) -> int:
@@ -764,11 +784,67 @@ class CacheManager:
             assert len(self.free_slots) >= needed_pages, "Eviction did not free enough space."
         allocated = self.free_slots[:needed_pages]
         self.free_slots = self.free_slots[needed_pages:]
+        if self._packed_ring_freed:
+            # Re-tenured pages leave the ring-released set: their (second) finish free must
+            # go through, and their shadow state restarts DENSE (per-tenure bookkeeping).
+            for p in allocated.tolist():
+                self._packed_ring_freed.discard(int(p))
+        shadow = getattr(self.swa_pool, "packed_shadow", None) if self.swa_pool is not None else None
+        if shadow is not None:
+            shadow.reset_tokens(self._page_to_token(allocated))
         return allocated
 
     def _free(self, indices: torch.Tensor) -> None:
-        if len(indices) > 0:
-            self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
+        if len(indices) == 0:
+            return
+        pages = indices[:: self.page_size]
+        if self._packed_ring_freed:
+            # Ring mode with pages released at seal time: filter + dedupe (see
+            # _filter_ring_freed). Empty set (incl. quarantine mode) = zero-overhead path.
+            pages = self._filter_ring_freed(pages)
+            if pages.numel() == 0:
+                return
+        self.free_slots = torch.cat([self.free_slots, pages])
+
+    # ----- packed-shadow release (see kvcache/packed_shadow.py) -----
+
+    def _filter_ring_freed(self, pages: torch.Tensor) -> torch.Tensor:
+        """Ring-mode guard for the finish/lazy frees: pages already returned to free_slots at
+        seal time must not go back a second time (the request's page-table row still names
+        them), and a re-tenured page may legitimately appear twice in one row -- dedupe.
+        Skipped pages leave the released set (their tenure is over; free list has them)."""
+        keep: list[int] = []
+        seen: set[int] = set()
+        for p in pages.tolist():
+            p = int(p)
+            if p in self._packed_ring_freed:
+                self._packed_ring_freed.discard(p)
+                continue
+            if p not in seen:
+                seen.add(p)
+                keep.append(p)
+        return torch.tensor(keep, dtype=self.free_slots.dtype, device=self.free_slots.device)
+
+    def free_packed_pages(self, tokens: torch.Tensor) -> None:
+        """Release sink for the pool's packed shadow: ``tokens`` are the dense full-pool token
+        ids whose packed copy now lives in every full layer's CsaStore (whole engine pages,
+        since the shadow releases at engine-page granularity).
+
+        quarantine: stats only; the request's normal finish free returns the pages, so no
+        double-free can occur and stock fallbacks/parity stay correct.
+        ring: return the engine pages to free_slots immediately and record them so the
+        finish free skips them (a released page must not go back twice).
+        """
+        if tokens.numel() == 0:
+            return
+        ps = self.page_size
+        pages = tokens.to(torch.int64).reshape(-1, ps)[:, 0] if ps > 1 else tokens.reshape(-1)
+        self.packed_stats["seal_released_pages"] += int(pages.numel())
+        if self.packed_free_mode != "ring":
+            return
+        self._packed_ring_freed.update(int(p) for p in pages.tolist())
+        self.packed_stats["ring_freed_pages"] += int(pages.numel())
+        self.free_slots = torch.cat([self.free_slots, pages.to(self.free_slots.dtype)])
 
     def _keys(self, ids: torch.Tensor, n: int) -> torch.Tensor:
         """Radix keys of the first ``n`` positions of ``ids``; with radix_lookahead, fewer when the token after them is not known yet."""

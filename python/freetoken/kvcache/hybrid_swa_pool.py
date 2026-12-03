@@ -11,6 +11,7 @@ from freetoken.utils import align_ceil, div_even
 
 from .base import BaseKVCachePool, WindowPoolSpec
 from .format import NONE, ROW_SCALE_FORMATS, KVFormat
+from .packed_shadow import PackedShadow, packed_shadow_enabled
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,70 @@ class HybridSWAKVCache(BaseKVCachePool):
         assert all(a.window > b.window for a, b in zip(self.window_states, self.window_states[1:]))
         self._state_tiers: list[_StateTier] = []
         self._alloc_state_tiers(num_state_rows)
+        # Packed shadow (see kvcache/packed_shadow.py): opt-in side-table tracking which
+        # full-pool pages the CSA packed far region already covers, so their dense pages can
+        # be released at seal time. Default off; FREETOKEN_PACKED_SHADOW=1 enables it.
+        self._packed_shadow: PackedShadow | None = None
+        if packed_shadow_enabled():
+            self.enable_packed_shadow()
+
+    # ---- packed shadow: dense-page release for the CSA packed far region ----
+
+    def enable_packed_shadow(self) -> PackedShadow:
+        """Build (or return) the packed-shadow side-table over the full pool's slot space."""
+        if self._packed_shadow is None:
+            shadow = PackedShadow(
+                num_tokens=self._full_num_tokens,
+                pack_size=self._page_size,
+                n_slabs=len({ref.index for ref in self.layers_mapping if ref.group == "full"}),
+                device=self._device,
+            )
+            shadow.bytes_per_token = self._full_bytes_per_token()
+            self._packed_shadow = shadow
+        return self._packed_shadow
+
+    @property
+    def packed_shadow(self) -> PackedShadow | None:
+        return self._packed_shadow
+
+    def set_packed_release_sink(self, fn) -> None:
+        """Register the allocator-side release policy (CacheManager.free_packed_pages)."""
+        if self._packed_shadow is not None:
+            self._packed_shadow.release_sink = fn
+
+    def _full_bytes_per_token(self) -> int:
+        """Dense bytes one full-group token occupies (K+V slab share + per-token scales)."""
+        g = self.full_kv_pool
+        total = int(g.buffer.numel() * g.buffer.element_size())
+        if g.scale_buffer is not None:
+            total += int(g.scale_buffer.numel() * g.scale_buffer.element_size())
+        return total // self._full_num_tokens
+
+    def full_slab_index(self, k_cache: torch.Tensor) -> int | None:
+        """Which full-layer slab the ``k_cache()``/``v_cache()`` view belongs to (by storage
+        identity); None for views outside the full group (the SWA pool's slabs). The CSA
+        arm's seal hook uses this to address seal_packed per layer."""
+        k_buffer = self.full_kv_pool.k_buffer
+        ptr = k_cache.data_ptr()
+        for i in range(k_buffer.shape[0]):
+            if k_buffer[i].data_ptr() == ptr:
+                return i
+        return None
+
+    def seal_packed(self, slab: int, full_slots: torch.Tensor) -> int:
+        """Mark ``full_slots`` packed in full-layer slab ``slab``; release (to the sink) every
+        pack page that just became fully covered across ALL full slabs. Idempotent per
+        (slab, token); returns the number of pack pages released this call.
+
+        The caller (the CSA arm's seal hook) must only seal slots whose dense rows it no
+        longer reads densely -- the recent window and any in-flight chunk stay unsealed.
+        """
+        shadow = self._packed_shadow
+        if shadow is None or full_slots.numel() == 0:
+            return 0
+        bases = shadow.mark_packed(slab, full_slots)
+        tokens = shadow.release_pages(bases)
+        return int(tokens.numel()) // shadow.pack_size
 
     @staticmethod
     def _allocate_group(
@@ -422,6 +487,11 @@ class HybridSWAKVCache(BaseKVCachePool):
             # by CacheManager.rebuild is then consistent by construction (idle-only).
             self._init_swa_paged_state()
         self._alloc_state_tiers(num_state_rows)
+        # The shadow's slot space changed with the pool geometry; drop it (the next seal or
+        # an enable_packed_shadow call re-creates it at the new size).
+        self._packed_shadow = None
+        if packed_shadow_enabled():
+            self.enable_packed_shadow()
 
     @classmethod
     def window_spec(cls, config) -> WindowPoolSpec | None:
