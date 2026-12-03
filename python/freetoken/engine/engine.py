@@ -627,6 +627,24 @@ class Engine:
         # hold the live-dense working set (recent window + one prefill chunk + slack),
         # not the served ceiling. Opt-in clamp, default off.
         _cap_tokens = int(os.environ.get("FREETOKEN_PACKED_DENSE_CAP_TOKENS", "0") or 0)
+        if _cap_tokens > 0:
+            # Fail fast on the stage-2 misconfiguration that cost the final bench
+            # pass four dead probes: the capped dense pool only stays ahead of a
+            # long prefill if the CSA prefill's sealed pages recycle. Without the
+            # packed shadow, seal_packed is a documented no-op, ring recycling
+            # never engages, and the pool exhausts mid-prefill (the scheduler
+            # then hits the prefix cache's unsupported-eviction path).
+            from freetoken.kvcache.packed_shadow import packed_shadow_enabled
+            _free_mode = os.environ.get(
+                "FREETOKEN_PACKED_FREE_MODE", "quarantine").strip().lower()
+            if not packed_shadow_enabled() or _free_mode != "ring":
+                raise ValueError(
+                    f"FREETOKEN_PACKED_DENSE_CAP_TOKENS={_cap_tokens} requires "
+                    "FREETOKEN_PACKED_SHADOW=1 + FREETOKEN_PACKED_FREE_MODE=ring: "
+                    "the capped dense pool only stays ahead of a long prefill if "
+                    "the CSA prefill's sealed pages recycle (seal_packed is a "
+                    "no-op without the packed shadow, so the pool exhausts "
+                    "mid-prefill and the scheduler hits unsupported eviction).")
         # The served ceiling stays the PRE-CAP token count: ring-mode packed
         # serving recycles the physical slab, but the page table, rotation
         # tables and request-length checks still cover the served length.

@@ -775,6 +775,20 @@ class CacheManager:
             if er.mamba_slots:
                 self.linear_state_pool.free(er.mamba_slots)
             return er.kv_indices
+        if need > 0:
+            shadow = (getattr(self.swa_pool, "packed_shadow", None)
+                      if self.swa_pool is not None else None)
+            raise RuntimeError(
+                f"KV pool cannot evict: short by ~{need} tokens "
+                f"(free {len(self.free_slots) * self.page_size} of "
+                f"{self.num_pages * self.page_size}), prefix cache "
+                f"{type(self.prefix_cache).__name__} has no evictable prefix, "
+                f"packed_free_mode={self.packed_free_mode!r}, "
+                "packed_dense_cap="
+                f"{os.environ.get('FREETOKEN_PACKED_DENSE_CAP_TOKENS', '') or 'off'}, "
+                f"packed_shadow={shadow is not None}. A dense-capped pool stays "
+                "ahead of a long prefill only when sealed pages recycle "
+                "(FREETOKEN_PACKED_SHADOW=1 + FREETOKEN_PACKED_FREE_MODE=ring).")
         return self.prefix_cache.evict(need)
 
     def _allocate(self, needed_pages: int) -> torch.Tensor:
