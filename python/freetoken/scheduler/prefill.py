@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Tuple
@@ -64,11 +65,20 @@ class PrefillAdder:
             self.pass_budget = self.token_budget
 
     def _kv_reservation_size(self, total_len: int, cached_len: int) -> int:
-        """Return the token-equivalent cost of the additional KV pages for a request."""
+        """Return the token-equivalent cost of the additional KV pages for a request.
+
+        Packed-pool stage-2 (inkling-longctx docs/packed-pool-design.md 6.4): with
+        FREETOKEN_PACKED_DENSE_CAP_TOKENS set, the CSA prefill path seals and
+        recycles every page beyond the live-dense bound (recent window + one
+        prefill chunk + slack), so admission may reserve the LIVE-DENSE bound
+        instead of the served length. Opt-in; default off keeps the exact
+        served-length reservation."""
         page_size = self.cache_manager.page_size
-        return (
-            div_ceil(total_len, page_size) - div_ceil(cached_len, page_size)
-        ) * page_size
+        n = (div_ceil(total_len, page_size) - div_ceil(cached_len, page_size)) * page_size
+        cap = int(os.environ.get("FREETOKEN_PACKED_DENSE_CAP_TOKENS", "0") or 0)
+        if cap > 0:
+            n = min(n, max(1, int(cap)))
+        return n
 
     def _try_allocate_one(self, req: PendingReq):
         if self.table_manager.available_size == 0:
