@@ -456,7 +456,7 @@ class HybridSWAKVCache(BaseKVCachePool):
                 continue
             cache_per_page += 8 * config.page_size  # full_to_swa_index_mapping bytes/page
             if config.cache_type != "swa_radix":
-                # naive swa pool (see _naive_swa_num_tokens): fixed concurrency x window.
+                # naive swa pool (see _naive_swa_num_tokens): concurrency x (window + chunk).
                 fixed_cache_size += per_token * _naive_swa_num_tokens(config)
             elif swa_pin is not None:
                 # pinned window == _swa_paged_num_tokens(override): max(floor, pin) + 1.
@@ -484,11 +484,14 @@ class HybridSWAKVCache(BaseKVCachePool):
     def rebuild_from_config(
         self, config, num_pages: int, *, num_swa_pages: int | None = None
     ) -> None:
-        # radix sizes the window by ratio (cross-request reuse), naive by concurrency x window.
+        # radix sizes the window by ratio (cross-request reuse), naive by concurrency x (window + chunk).
         if config.cache_type == "swa_radix":
             num_swa_tokens = _swa_paged_num_tokens(config, num_pages + 1, num_swa_pages=num_swa_pages)
+            self.prefill_chunk_budget = None
         else:
             num_swa_tokens = _naive_swa_num_tokens(config)
+            # keep the chunk cap in step with the rebuilt pool (the scheduler re-reads it)
+            self.prefill_chunk_budget = _naive_prefill_chunk(config)
         # +1 for the dummy page (matches create_kvcache_pool)
         self.rebuild(num_full_pages=num_pages + 1, num_swa_tokens=num_swa_tokens,
                      num_state_rows=state_num_rows(config, num_swa_tokens))
@@ -510,14 +513,29 @@ class HybridSWAKVCache(BaseKVCachePool):
 # ---- SWA pool sizing (pure arithmetic; the pool family's geometry formulas) ----
 
 
+# The naive path's prefill chunk cap: the scheduler chunks prompts at max_extend_tokens
+# (default 8192), so the window pool only has to seat window + ONE chunk per request -- not
+# window + max_forward_len. max_forward_len is the served ceiling (max_seq_len), which sized
+# the pool at ~max_seq_len per request regardless of the chunk actually run: GiB of swa for
+# prompts no single chunk ever spans.
+NAIVE_PREFILL_CHUNK_TOKENS = 8192
+
+
+def _naive_prefill_chunk(config) -> int:
+    """The prefill chunk the naive window pool is sized (and capped) for."""
+    return max(1, min(getattr(config, "max_forward_len", 0) or 0, NAIVE_PREFILL_CHUNK_TOKENS))
+
+
 def _naive_swa_num_tokens(config) -> int:
-    """Naive SWA pool = one window+headroom buffer per concurrent request. Sized so a request's
-    whole swa footprint (up to max_forward_len) fits without prefill-time out-of-window freeing;
-    the decode driver still bounds it during generation. == sglang's concurrency x window cap on
-    the shared paged pool (memory-efficient naive with prefill-time freeing is a follow-up)."""
+    """Naive SWA pool = one chunked-prefill working set per concurrent request: a chunk holds
+    its whole swa live at once (out-of-window frees run only between chunks, stream-ordered
+    under overlap scheduling), so per-request live peaks at ~window + one prefill chunk and
+    the decode driver bounds the growth beyond it. The pool family caps the prefill chunk to
+    the same budget (``prefill_chunk_budget``, the DSV4 window tier's contract on the generic
+    CacheManager), so the scheduler never runs a chunk the pool cannot seat."""
     swa_group = config.model_config.swa_attention_group()
     assert swa_group is not None
-    width = align_ceil(swa_group.sliding_window + config.max_forward_len + 1, 32)
+    width = align_ceil(swa_group.sliding_window + _naive_prefill_chunk(config) + 1, 32)
     return (config.max_running_req + 1) * width
 
 

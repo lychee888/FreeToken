@@ -86,7 +86,12 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
     secondary tier -- window pool, index slab, state rings -- are derived here or inside
     the pool). Single factory entry for all pool families, DSV4 included."""
     from .dsv4.v4_cost_model import _dsv4_pool_sizes
-    from .hybrid_swa_pool import _naive_swa_num_tokens, _swa_paged_num_tokens, state_num_rows
+    from .hybrid_swa_pool import (
+        _naive_prefill_chunk,
+        _naive_swa_num_tokens,
+        _swa_paged_num_tokens,
+        state_num_rows,
+    )
     from .dsv4.v4_pool import DSV4PagedKVCache
 
     model_config = config.model_config
@@ -122,16 +127,17 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
 
     num_swa_tokens = None
     num_state_rows: tuple[int, ...] = ()
+    naive_prefill_chunk: int | None = None
     # Both the naive and radix SWA paths share the global-paged swa pool; radix sizes it by
-    # ratio (cross-request reuse), naive by concurrency x window.
+    # ratio (cross-request reuse), naive by concurrency x (window + one prefill chunk).
     if model_config.has_swa_attention:
-        num_swa_tokens = (
-            _swa_paged_num_tokens(config, num_pages + 1)
-            if config.cache_type == "swa_radix"
-            else _naive_swa_num_tokens(config)
-        )
+        if config.cache_type == "swa_radix":
+            num_swa_tokens = _swa_paged_num_tokens(config, num_pages + 1)
+        else:
+            num_swa_tokens = _naive_swa_num_tokens(config)
+            naive_prefill_chunk = _naive_prefill_chunk(config)
         num_state_rows = state_num_rows(config, num_swa_tokens)
-    return create_kvcache_pool(
+    pool = create_kvcache_pool(
         model_config=model_config,
         num_pages=num_pages + 1,  # +1 for dummy page
         page_size=config.page_size,
@@ -143,6 +149,12 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
     )
+    if naive_prefill_chunk is not None:
+        # The naive window pool seats window + one chunk per request (see
+        # _naive_swa_num_tokens); publish the cap so the scheduler chunks prompts to what the
+        # pool can seat (the CacheManager picks this up as its prefill_chunk_budget).
+        pool.prefill_chunk_budget = naive_prefill_chunk
+    return pool
 
 
 def create_kvcache_pool(
