@@ -627,6 +627,10 @@ class Engine:
         # hold the live-dense working set (recent window + one prefill chunk + slack),
         # not the served ceiling. Opt-in clamp, default off.
         _cap_tokens = int(os.environ.get("FREETOKEN_PACKED_DENSE_CAP_TOKENS", "0") or 0)
+        # The served ceiling stays the PRE-CAP token count: ring-mode packed
+        # serving recycles the physical slab, but the page table, rotation
+        # tables and request-length checks still cover the served length.
+        self._served_num_tokens = self.num_pages * config.page_size
         if _cap_tokens > 0:
             _cap_pages = max(2, -(-int(_cap_tokens) // config.page_size))
             if _cap_pages < self.num_pages:
@@ -658,7 +662,7 @@ class Engine:
 
         # ======================= Page table initialization ========================
         # NOTE: 1. aligned to 128 bytes; 2. store raw locations instead of pages
-        self.max_seq_len, aligned_max_seq_len = _seq_limits(config, num_tokens)
+        self.max_seq_len, aligned_max_seq_len = _seq_limits(config, max(num_tokens, getattr(self, "_served_num_tokens", num_tokens)))
         self.ctx.page_table = self.page_table = torch.zeros(  # + 1 for dummy request
             (config.max_running_req + 1, aligned_max_seq_len),
             dtype=torch.int32,
@@ -1265,7 +1269,7 @@ class Engine:
 
     def _refresh_seq_state(self, config) -> None:
         num_tokens = self.num_pages * config.page_size
-        self.max_seq_len, aligned_max_seq_len = _seq_limits(config, num_tokens)
+        self.max_seq_len, aligned_max_seq_len = _seq_limits(config, max(num_tokens, getattr(self, "_served_num_tokens", num_tokens)))
         if aligned_max_seq_len != self.page_table.shape[1]:
             # max_seq_len changed (e.g. KV grew past the startup token budget); the page table
             # columns must track it or new requests would index out of bounds. The scheduler
