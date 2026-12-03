@@ -125,14 +125,53 @@ class EngineConfig:
     # KV capacity in tokens; resolved into num_page_override by _adjust_config once page_size
     # is final. Mutually exclusive with num_page_override.
     num_token_override: int | None = None
+    # CSA serving (inkling2 global layers): packed rot-Q4 page KV + sparse page
+    # attention on DECODE. All keys default OFF -- with the defaults the engine
+    # builds and runs byte-identical to stock. page_budget > 0 together with
+    # page_tokens > 0 enables the native CSA decode hook; rescore_top > 0 turns
+    # on the second-round page rescore (rescore_samples probes per candidate).
+    csa_page_tokens: int = 0
+    csa_page_budget: int = 0
+    csa_rescore_top: int = 0
+    csa_rescore_samples: int = 8
+    # CSA prefill is NOT served natively yet (the bench patch layer
+    # tools/model_bench/arms.py owns it); the engine rejects the key.
+    csa_prefill: bool = False
     # Runtime knobs of the multimodal path; the architecture side (vision_config, mrope) lives in ModelConfig.
     mm: MultimodalConfig = field(default_factory=MultimodalConfig)
+
+    @property
+    def csa_active(self) -> bool:
+        """True when the native CSA decode path is enabled (both page keys > 0)."""
+        return self.csa_page_budget > 0 and self.csa_page_tokens > 0
 
     @property
     def kv_format(self) -> KVFormat:
         return resolve_kv_format(self.kv_cache_dtype)
 
     def __post_init__(self):
+        if (self.csa_page_budget > 0) != (self.csa_page_tokens > 0):
+            raise ValueError(
+                "csa: set BOTH csa_page_tokens and csa_page_budget to enable the CSA "
+                "decode path (both 0 keeps it off, the stock behavior)"
+            )
+        if self.csa_active:
+            if self.csa_rescore_top > 0 and self.csa_rescore_samples < 1:
+                raise ValueError(
+                    f"csa_rescore_top={self.csa_rescore_top} needs csa_rescore_samples >= 1, "
+                    f"got {self.csa_rescore_samples}"
+                )
+            if self.csa_prefill:
+                raise ValueError(
+                    "csa_prefill is not wired in the native engine yet; CSA prefill lives "
+                    "in the bench patch layer (tools/model_bench/arms.py)"
+                )
+            if self.cuda_graph_bs:
+                raise ValueError(
+                    "csa: decode CUDA graphs are incompatible with the CSA decode hook "
+                    "(replay skips it and capture would run host-side store updates); "
+                    "pass cuda_graph_bs=[] with the csa_* keys"
+                )
         if not (self.moe_locked_fetch == -1 or 0.0 <= self.moe_locked_fetch <= 1.0):
             raise ValueError(f"moe_locked_fetch must be -1 (auto) or in [0, 1], got {self.moe_locked_fetch}")
         if self.moe_locked_fetch > 0 and round(self.moe_locked_fetch * (1 << 16)) == 0:

@@ -531,6 +531,7 @@ class Engine:
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.config = config  # retained for runtime cache rebuild (rebuild_runtime_cache)
+        self.csa = None  # CSA decode hook (models.inkling2.csa_native) when the csa_* keys enable it
         # KV pool family fixed at construction from the model config: its classmethods own the
         # page-token geometry and cost arithmetic the engine needs BEFORE the pool exists
         # (num_pages sizing, --moe-cache-auto); the instance owns rebuild/validation after.
@@ -696,6 +697,18 @@ class Engine:
         if config.attention_backend.split(",")[0] == "triton":
             # Prefill runs on the first comma part; warm its autotune cache.
             self._warmup_prefill()
+
+        # ======================= CSA serving hook (inkling2 decode) ========================
+        # After CUDA, pool and graphs are settled: the installer imports the CSA
+        # codec stack and materializes its rotation tables (needs CUDA up).
+        if config.csa_active:
+            from freetoken.models.inkling2.csa_native import install_csa
+
+            self.csa = install_csa(config)
+            logger.info_rank0(
+                f"CSA decode enabled: page_tokens={config.csa_page_tokens} "
+                f"page_budget={config.csa_page_budget} rescore_top={config.csa_rescore_top}"
+            )
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         if config.tp_info.size == 1 or config.use_pynccl:

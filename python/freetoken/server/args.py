@@ -525,6 +525,38 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--csa-page-tokens",
+        type=int,
+        default=ServerArgs.csa_page_tokens,
+        help="CSA packed page size in tokens (inkling2 global layers). With "
+        "--csa-page-budget 0 this stays off and the engine is byte-identical to stock.",
+    )
+    parser.add_argument(
+        "--csa-page-budget",
+        type=int,
+        default=ServerArgs.csa_page_budget,
+        help="CSA pages selected per head per decode step; 0 (with --csa-page-tokens 0) keeps CSA off.",
+    )
+    parser.add_argument(
+        "--csa-rescore-top",
+        type=int,
+        default=ServerArgs.csa_rescore_top,
+        help="CSA second-round rescore candidate count (0 = off).",
+    )
+    parser.add_argument(
+        "--csa-rescore-samples",
+        type=int,
+        default=ServerArgs.csa_rescore_samples,
+        help="CSA rescore probe samples per candidate.",
+    )
+    parser.add_argument(
+        "--csa-prefill",
+        action="store_true",
+        default=ServerArgs.csa_prefill,
+        help="Not served by the native engine yet (bench patch layer only); the engine rejects it.",
+    )
+
+    parser.add_argument(
         "--text-model-only",
         action="store_true",
         default=False,

@@ -152,10 +152,12 @@ class Scheduler(SchedulerIOMixin):
         self._model_is_mrope = config.model_config.model_is_mrope
         self._warned_cut_image = False
         moe_cache = getattr(self.engine, "moe_offload_cache", None)
+        csa = getattr(self.engine, "csa", None)
         self.status_reporter = SchedulerStatusReporter(
             log=logger.info_rank0,
             decode_log_interval=config.decode_log_interval,
             moe_stats=self._moe_stats_line if config.moe_collect_stats and moe_cache is not None else None,
+            csa_stats=(lambda: csa.stats_line()) if csa is not None else None,
         )
 
         # Initialize the I/O mixin

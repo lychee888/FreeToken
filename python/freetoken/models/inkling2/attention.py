@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import torch
 from freetoken.attention.triton import TritonMetadata
@@ -16,6 +16,14 @@ if TYPE_CHECKING:
 
 # query rows whose bias table is materialized at once: [rows, heads, rel_extent] bf16
 _BIAS_ROWS = 2048
+
+# Native CSA decode hook, installed by the engine when the EngineConfig csa_*
+# keys enable it (freetoken/models/inkling2/csa_native.py). None (the default)
+# keeps the stock kernel call below byte-identical. Contract: called with
+# exactly the stock decode_attention argument list (the quant dict as kwargs);
+# returns True when it wrote ``out`` (the CSA branch or its own stock
+# fallback), False to run the stock kernel (SWA layers).
+_csa_decode_hook: Callable | None = None
 
 
 class Inkling2Attention(BaseOP):
@@ -115,10 +123,17 @@ class Inkling2Attention(BaseOP):
                 del bias  # else the next table is built while this one is still live
         else:
             bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
-            decode_attention(
-                q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
-                **quant,
-            )
+            hook = _csa_decode_hook
+            if hook is not None and hook(
+                q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices,
+                self._sm_scale, self.sliding_window, self.rel_extent, out, **quant,
+            ):
+                pass
+            else:
+                decode_attention(
+                    q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
+                    **quant,
+                )
         return self.o_proj.forward(out)
 
 
